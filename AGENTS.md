@@ -25,9 +25,9 @@ These are deliberate design decisions made by the project owner, not accidents t
    - New features (proxy, rewrite, headers, limits, ...) are modules built through `IModule`, directives, `ScopeConfig<T>` and phase handlers.
    - If a module needs something the API doesn't offer, extend `Httpgrl.Abstractions` deliberately and minimally. Don't reach into Core.
    - **Modules never see filesystem paths.** They name resources by the validated request path and ask the core through `ctx.Probe`, `ctx.OpenFile` and `ctx.ListDirectory`, then send with `Response.SendFileAsync(FileResource, ...)`. Don't add a `MapToPath`-style escape hatch to the API.
-   - Why: filesystem policy (containment, safe opens, `disable_symlinks`, a future open-file cache) has exactly one implementation.
+   - Why: filesystem policy (containment, safe opens, `disable_symlinks`) has exactly one implementation.
    - This is a design boundary, not a sandbox: .NET can't stop compiled-in code from calling `System.IO`. So `scripts/check-boundaries.sh`, which `ci.sh` runs, fails the build if a module project uses filesystem APIs, P/Invoke, process spawning, reflection or assembly loading, or references anything but `Httpgrl.Abstractions`.
-   - The `$request_filename`/`$document_root` variables exist for *config* (e.g. a future FastCGI module's params), not as a way for module code to get at paths.
+   - The `$request_filename`/`$document_root` variables exist for *config* (e.g. FastCGI params), not as a way for module code to get at paths.
    - The core's own features (`http_core`, `http_ssl`, `http_log`) use the same API.
 
 5. **Best implementation over backwards compatibility.**

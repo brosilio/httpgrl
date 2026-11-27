@@ -50,7 +50,7 @@ Inside Core:
 ## Design decisions
 
 These came out of the HTTP/2–HTTP/3 and protocol-library plans, and still hold. Open work from those plans is
-tracked in GitHub issues ([#1](https://github.com/brosilio/httpgrl/issues/1)–[#8](https://github.com/brosilio/httpgrl/issues/8)).
+tracked in [GitHub issues](https://github.com/brosilio/httpgrl/issues).
 
 **HTTP/2 and HTTP/3**
 - **Written in-house.** No `libmsquic` and no `System.Net.Quic`: they need a native package that may not be on a
@@ -82,7 +82,7 @@ tracked in GitHub issues ([#1](https://github.com/brosilio/httpgrl/issues/1)–[
   reference nothing of ours, `Httpgrl.Http3` only those two, and none of them reference Core or Abstractions.
 - **Safe defaults;** anything game-specific (drop-oldest queues, a congestion-bypass budget) is opt-in per connection.
 - **Distributed by project reference,** not NuGet. Their API is semver public API (see AGENTS.md).
-- HTTP/1, HTTP/2, hosting and the pipeline stay in Core until a consumer outside httpgrl needs them.
+- HTTP/1, HTTP/2, hosting and the pipeline stay in Core until a consumer outside httpgrl needs them ([#6](https://github.com/brosilio/httpgrl/issues/6)).
 
 ## Testing
 

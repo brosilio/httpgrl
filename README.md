@@ -51,19 +51,11 @@ Prebuilt Linux x86-64 binaries are attached to each [release](https://github.com
 | [Development](docs/development.md) | Project layout, design decisions, testing (fuzzing, soak, benchmark) and writing a module. |
 | [Changelog](CHANGELOG.md) | Release history ([semver](https://semver.org/)). |
 
-## Roadmap
+## Platforms
 
-Open work is tracked in [issues](https://github.com/brosilio/httpgrl/issues):
-- QUIC datagrams for games ([#1](https://github.com/brosilio/httpgrl/issues/1)) and WebTransport over HTTP/3 ([#2](https://github.com/brosilio/httpgrl/issues/2)).
-- HTTP/2 and HTTP/3 hardening: an interop matrix and bad-network runs ([#3](https://github.com/brosilio/httpgrl/issues/3)).
-- Per-protocol metrics ([#4](https://github.com/brosilio/httpgrl/issues/4)), and QUIC ECN and v2 ([#5](https://github.com/brosilio/httpgrl/issues/5)).
-- Signed images.
-- Windows and macOS. They're deferred until there's hardware to test on: Linux is the only platform exercised today.
-  The Windows- and macOS-specific code paths (path guards, socket options, SChannel and Secure Transport TLS) are
-  untested.
+Linux is the only platform tested today. Windows and macOS code paths exist but are untested.
 
-Also not yet supported: `disable_symlinks if_not_owner`, `map ... hostnames`, OCSP checking of client certificates,
-an open-file cache, and `sendfile(2)` for plaintext responses.
+Open work is tracked in [issues](https://github.com/brosilio/httpgrl/issues).
 
 ## License
 
