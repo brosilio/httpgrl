@@ -64,6 +64,16 @@ internal static partial class LocalFiles
                 };
             }
             h = new SafeFileHandle(fd, ownsHandle: true);
+            if (OperatingSystem.IsLinux() && Stat(h, out var kind, out length, out mtimeUtc))
+            {
+                // One statx instead of the three fstats (and an lseek) below. Only regular files are served: not
+                // directories, FIFOs, sockets or devices.
+                if (kind == ResourceKind.File) { handle = h; return OpenResult.Ok; }
+                h.Dispose();
+                length = 0;
+                mtimeUtc = default;
+                return kind == ResourceKind.Directory ? OpenResult.IsDirectory : OpenResult.NotRegularFile;
+            }
         }
 
         try
@@ -180,6 +190,55 @@ internal static partial class LocalFiles
         }
     }
 
+    private static int _statx = 1; // 0 once statx turns out to be unavailable (ENOSYS; EPERM under some seccomp profiles)
+
+    /// <summary>
+    /// Type, size and whole-second mtime of an open file, with one statx(2) (Linux; its struct has the same layout on
+    /// every architecture, in native byte order). <see cref="ResourceKind.Missing"/> stands for "neither a regular file nor a directory".
+    /// False if statx isn't available: the caller falls back to .NET's calls.
+    /// </summary>
+    private static bool Stat(SafeFileHandle h, out ResourceKind kind, out long length, out DateTime mtimeUtc)
+    {
+        kind = ResourceKind.Missing;
+        length = 0;
+        mtimeUtc = default;
+        if (Volatile.Read(ref _statx) == 0) return false;
+        Span<byte> buf = stackalloc byte[256];
+        const int AtEmptyPath = 0x1000, StatxType = 0x1, StatxMtime = 0x40, StatxSize = 0x200;
+        if (StatX(h, "", AtEmptyPath, StatxType | StatxMtime | StatxSize, ref MemoryMarshal.GetReference(buf)) != 0)
+        {
+            int errno = Marshal.GetLastPInvokeError();
+            if (errno is 38 or 1) Volatile.Write(ref _statx, 0); // ENOSYS, EPERM
+            return false;
+        }
+        uint mask = MemoryMarshal.Read<uint>(buf);
+        if ((mask & (StatxType | StatxMtime | StatxSize)) != (StatxType | StatxMtime | StatxSize)) return false;
+        int type = MemoryMarshal.Read<ushort>(buf[28..]) & 0xF000; // stx_mode & S_IFMT
+        kind = type == 0x8000 ? ResourceKind.File : type == 0x4000 ? ResourceKind.Directory : ResourceKind.Missing;
+        length = MemoryMarshal.Read<long>(buf[40..]);   // stx_size
+        long sec = MemoryMarshal.Read<long>(buf[112..]); // stx_mtime.tv_sec
+        mtimeUtc = DateTime.UnixEpoch.AddSeconds(sec);
+        return true;
+    }
+
+    /// <summary>pread(2), retried on EINTR; IOException on failure, like <see cref="RandomAccess.Read(SafeFileHandle, Span{byte}, long)"/>.</summary>
+    internal static int PRead(SafeFileHandle h, Span<byte> buffer, long offset)
+    {
+        while (true)
+        {
+            nint n = PReadNative(h, ref MemoryMarshal.GetReference(buffer), buffer.Length, offset);
+            if (n >= 0) return (int)n;
+            int errno = Marshal.GetLastPInvokeError();
+            if (errno != 4) throw new IOException($"pread failed (errno {errno})", errno); // EINTR: retry
+        }
+    }
+
+    [LibraryImport("libc", EntryPoint = "statx", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int StatX(SafeFileHandle dirfd, string path, int flags, int mask, ref byte statxbuf);
+
+    [LibraryImport("libc", EntryPoint = "pread64", SetLastError = true)]
+    private static partial nint PReadNative(SafeFileHandle fd, ref byte buf, nint count, long offset);
+
     [LibraryImport("libc", EntryPoint = "open", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
     private static partial int Open(string path, int flags);
 
@@ -200,7 +259,10 @@ internal sealed class LocalFileResource(SafeFileHandle handle, long length, Date
     public override string ContentType => contentType;
 
     // Blocking pread: page-cache hits cost microseconds; a thread-pool hop per block costs more.
-    public override int Read(Span<byte> buffer, long offset) => RandomAccess.Read(handle, buffer, offset);
+    // On Linux, pread directly: RandomAccess.Read probes every new handle with lseek, and the handle is known to be a
+    // regular file (Open checked).
+    public override int Read(Span<byte> buffer, long offset) =>
+        OperatingSystem.IsLinux() ? LocalFiles.PRead(handle, buffer, offset) : RandomAccess.Read(handle, buffer, offset);
 
     public override void Dispose() => handle.Dispose();
 }

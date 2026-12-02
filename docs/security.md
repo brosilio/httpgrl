@@ -70,7 +70,7 @@ A sweeper thread checks every connection's deadlines; each connection only stamp
 
 ## File serving
 
-- Unix opens use `O_NONBLOCK|O_CLOEXEC`, so a FIFO in the web root can't hang a thread. Non-seekable files get a 403.
+- Unix opens use `O_NONBLOCK|O_CLOEXEC`, so a FIFO in the web root can't hang a thread. Only regular files are served: FIFOs, sockets and devices (even seekable ones such as `/dev/zero`) get a 403.
 - Directory listings are HTML-escaped and their hrefs percent-encoded, with a `./` prefix so a file named `javascript:` can't become a link scheme.
 - Symlinks are followed by default (as nginx), including out of the root. `disable_symlinks on` refuses them race-free.
 

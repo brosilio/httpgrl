@@ -496,6 +496,21 @@ internal static class IntegrationTests
             T.True(sw.ElapsedMilliseconds < 1000);
         });
 
+        T.Add("security: a device in the web root isn't served, though it's seekable", async () =>
+        {
+            if (!OperatingSystem.IsLinux()) return;
+            await using var s = TestServer.Start(Base, d =>
+            {
+                Populate(d);
+                File.CreateSymbolicLink(Path.Combine(d, "www", "zero"), "/dev/zero");
+                File.CreateSymbolicLink(Path.Combine(d, "www", "null"), "/dev/null");
+            });
+            T.Eq(403, Status(await s.Raw(Get("/zero"), 3000)));
+            T.Eq(403, Status(await s.Raw(Get("/null"), 3000)));
+            var r = await s.Raw(Get("/index.html"));
+            T.Eq(200, Status(r)); // and regular files still are
+        });
+
         T.Add("http: try_files, named location, error_page", async () =>
         {
             await using var s = TestServer.Start(Base, Populate);

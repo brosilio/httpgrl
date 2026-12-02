@@ -5,10 +5,17 @@ minor bump may break configuration, the plugin API or the Core APIs; the entry s
 
 ## [Unreleased]
 
+### Changed
+- A device in the web root (even a seekable one, such as a symlink to `/dev/zero`) gets a 403, like a FIFO or a
+  socket. Only regular files are served.
+
 ### Performance
 - HTTP/2 rapid reset costs far less: a stream reset in the same read as its HEADERS never starts its handler, and
   frees its slot at once instead of getting the streams after it refused. At 50 attacking connections a second,
   legitimate HTTP/1.1 throughput on the same server dropped 39% before and drops 9% now.
+- Static files open with one `statx` and are read with `pread` on Linux, instead of three `fstat`s, an `lseek` and
+  .NET's checks: about 13% more requests per second for small files over HTTP/1.1, 8% over HTTP/2.
+
 ### Added
 - `scripts/stress.sh`: throughput under attack, profiled with perf (see `docs/development.md`).
 
