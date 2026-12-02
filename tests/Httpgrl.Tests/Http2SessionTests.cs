@@ -199,6 +199,29 @@ internal static class Http2SessionTests
             T.Contains("too many streams reset, refused or malformed", s.LogText()); // this defence, not the control-frame budget
         });
 
+        T.Add("http2: a stream reset in the same read as its HEADERS never runs its handler (rapid reset stays cheap)", async () =>
+        {
+            await using var up = FakeUpstream.Echo();
+            await using var s = TestServer.Start(Conf($"location /up/ {{ proxy_pass http://127.0.0.1:{up.Port}/; }}"), Populate);
+            await using var h = await RawH2.ConnectAsync(s.Port);
+            // More pairs than http2_max_concurrent_streams (128), in one write: an unstarted stream's slot is freed at
+            // once, so none is refused either, and the reset budget (twice the limit) isn't spent.
+            var batch = new List<byte>();
+            for (int id = 1; id <= 2 * 150; id += 2)
+            {
+                var block = new byte[64];
+                int len = 0;
+                foreach (var (n, v) in new[] { (":method", "GET"), (":scheme", "https"), (":path", "/up/x"), (":authority", "h2.test") }) HpackEncoder.Encode(ref block, ref len, n, v);
+                batch.AddRange(RawH2.Frame(FrameType.Headers, (byte)(FrameFlags.EndHeaders | FrameFlags.EndStream), id, block[..len]));
+                batch.AddRange(FrameWriter.RstStream(id, H2Error.Cancel));
+            }
+            await h.SendAsync([.. batch]);
+            await h.SendHeadersAsync(301, true, (":method", "GET"), (":scheme", "https"), (":path", "/index.html"), (":authority", "h2.test"));
+            T.Eq("200", await h.ReadStatusAsync(301)); // every frame before it has been processed
+            T.Eq(0, up.Accepted);
+            T.NotContains("RefusedStream", s.LogText());
+        });
+
         T.Add("http2: CONTINUATION floods and control-frame floods end the connection", async () =>
         {
             await using var s = TestServer.Start(Conf(), Populate);

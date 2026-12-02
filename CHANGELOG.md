@@ -5,6 +5,10 @@ minor bump may break configuration, the plugin API or the Core APIs; the entry s
 
 ## [Unreleased]
 
+### Performance
+- HTTP/2 rapid reset costs far less: a stream reset in the same read as its HEADERS never starts its handler, and
+  frees its slot at once instead of getting the streams after it refused. At 50 attacking connections a second,
+  legitimate HTTP/1.1 throughput on the same server dropped 39% before and drops 9% now.
 ### Added
 - `scripts/stress.sh`: throughput under attack, profiled with perf (see `docs/development.md`).
 

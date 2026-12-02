@@ -50,6 +50,7 @@ internal sealed class Http2Session
     private readonly object _lock = new();
     private readonly Dictionary<int, H2Stream> _streams = new();
     private readonly List<Task> _handlers = new();
+    private readonly List<(H2Stream S, int Code)> _pending = new(); // admitted, handler not started yet; reader thread
     private readonly SemaphoreSlim _write = new(1, 1);
     private readonly List<TaskCompletionSource> _windowWaiters = new();
 
@@ -145,6 +146,7 @@ internal sealed class Http2Session
         catch (H2Exception e)
         {
             _rt.Log.Info("http/2 connection error", new("event", "http2_connection_rejected"), new("conn", _conn.Id), new("code", e.Code.ToString()), new("reason", e.Message), new("remote", _info.RemoteAddress));
+            StartPending(); // streams before the error stay admitted, as the GOAWAY says
             await GoAwayAsync(e.Code).ConfigureAwait(false);
             await LingerAsync().ConfigureAwait(false);
         }
@@ -152,6 +154,7 @@ internal sealed class Http2Session
         finally
         {
             retired.Dispose();
+            StartPending();
             Task[] handlers;
             H2Stream[] open;
             lock (_lock)
@@ -206,6 +209,7 @@ internal sealed class Http2Session
                 _end -= _start;
                 _start = 0;
             }
+            StartPending(); // everything buffered has been read: a reset that came with its HEADERS has been seen
             int r = await _transport.ReadAsync(_in.AsMemory(_end)).ConfigureAwait(false);
             if (r == 0) return (false, default, 0, 0);
             _end += r;
@@ -350,6 +354,17 @@ internal sealed class Http2Session
         s.RemoteClosed = true;
         s.LocalClosed = true; // no more frames from us either
         s.Abort("reset by client (" + code + ")", code, sendReset: false);
+        // Its handler hasn't started, so it has nothing to stop: finish it now (it's logged) and free its slot, rather
+        // than refusing the streams that follow it in this read.
+        for (int i = _pending.Count - 1; i >= 0; i--)
+        {
+            if (_pending[i].S != s) continue;
+            int c = _pending[i].Code;
+            _pending.RemoveAt(i);
+            var t = RunStreamAsync(s, c);
+            if (!t.IsCompleted) lock (_lock) _handlers.Add(t);
+            break;
+        }
     }
 
     private async ValueTask HeadersAsync(Frame f, ReadOnlyMemory<byte> payload)
@@ -478,8 +493,23 @@ internal sealed class Http2Session
         _info.CountRequest();
         if (_info.Requests >= _core.KeepaliveRequestsMax) GoAwayLater(H2Error.NoError); // keepalive_requests, as on HTTP/1.1
         _mgr.Track(stream);
-        var t = Task.Run(() => RunStreamAsync(stream, code));
-        lock (_lock) _handlers.Add(t);
+        _pending.Add((stream, code));
+    }
+
+    /// <summary>
+    /// Start the handlers of the streams admitted since the last read. Waiting until the buffered frames are processed
+    /// costs nothing (they're already here), and a stream reset in the same read (rapid reset sends HEADERS and
+    /// RST_STREAM together) then never runs its handler: no file opened, no response begun and cancelled.
+    /// </summary>
+    private void StartPending()
+    {
+        if (_pending.Count == 0) return;
+        foreach (var (s, code) in _pending)
+        {
+            var t = Task.Run(() => RunStreamAsync(s, code));
+            lock (_lock) _handlers.Add(t);
+        }
+        _pending.Clear();
     }
 
     private async ValueTask DataAsync(Frame f, ReadOnlyMemory<byte> payload)
@@ -536,6 +566,8 @@ internal sealed class Http2Session
         try
         {
             int reject = RequestLifecycle.Route(ctx, _hosts, _tlsServer, code > 0 ? code : 0);
+            // Reset before its handler started: log it (as incomplete), but don't begin work only to cancel it.
+            if (s.IsAborted) return;
             ctx.SetKeepAlive(true);
             s.Phase = "processing";
             bool clean = await RequestLifecycle.RunAsync(ctx, reject).ConfigureAwait(false);
