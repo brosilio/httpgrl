@@ -132,6 +132,24 @@ level with buffering off. `--bench-h2 url [seconds] [streams]` does the same ove
 .NET's client: about 23k req/s for 1 KiB files, 400 MiB/s for 40 KB and 480 MiB/s for 1 MiB on 64 streams. The client
 is the limit there, so it measures regressions, not the server's ceiling.
 
+### Stress and profiling (Linux)
+
+`scripts/stress.sh [seconds] [scenario-filter]` measures throughput under attack and profiles the server while it
+runs. It needs `h2load` (Debian's `nghttp2-client`; HTTP/3 scenarios need one built with HTTP/3, given as `H2LOAD`)
+and `perf` (`linux-perf`, with `kernel.perf_event_paranoid` at 1 or lower). It builds an unstripped native AOT
+server, pins it to half the physical cores and the load to the rest, and runs each scenario (HTTP/1.1, TLS, HTTP/2 and
+HTTP/3; small and 40 KB files, gzip, the proxy) twice: clean, then alongside `--attack`, which sends slow-loris,
+connection churn, garbage, oversized heads, half-sent bodies, mid-download resets, TLS handshakes and HTTP/2 rapid
+reset, PING and CONTINUATION floods from 64 source addresses, each at a fixed rate. The summary gives requests per
+second, latency, failures and the server's CPU use per run. Each run also keeps the h2load output, the attack counts,
+`perf.data` and its top symbols, under `artifacts/stress/`.
+
+```sh
+scripts/stress.sh 10                                       # everything
+ATTACKS=h2-rapid-reset scripts/stress.sh 8 h1-1k           # what one attack costs
+STRESS_BIN=artifacts/base scripts/stress.sh 8 --no-attack  # a baseline build, for comparison
+```
+
 ## Writing a module
 
 A module declares directives (and variables), stores settings in typed per-scope config slots that inherit

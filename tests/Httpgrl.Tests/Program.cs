@@ -6,6 +6,7 @@ if (args is ["--bench", ..]) return Bench.RunCli(args);
 if (args is ["--bench-h2", ..]) return Bench.RunH2Cli(args);
 if (args is ["--quic-echo", ..]) return QuicEndpointTests.RunEchoCli(args);
 if (args is ["--bench-quic", ..]) return QuicBench.RunCli(args);
+if (args is ["--attack", ..]) return Stress.RunCli(args);
 
 UnitTests.Register();
 MonitoringTests.Register();
