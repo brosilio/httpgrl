@@ -15,9 +15,13 @@ minor bump may break configuration, the plugin API or the Core APIs; the entry s
   legitimate HTTP/1.1 throughput on the same server dropped 39% before and drops 9% now.
 - Static files open with one `statx` and are read with `pread` on Linux, instead of three `fstat`s, an `lseek` and
   .NET's checks: about 13% more requests per second for small files over HTTP/1.1, 8% over HTTP/2.
+- gzip at level 1 (the default) compresses bodies of up to 64 KiB with a built-in encoder instead of zlib, whose
+  per-stream setup (about 256 KiB allocated and cleared) cost more than the compression: 52% more requests per second
+  for a gzipped 1 KB file (33k to 50k), 5% for a 40 KB page. Same compression ratio (within 1%).
 
 ### Added
 - `scripts/stress.sh`: throughput under attack, profiled with perf (see `docs/development.md`).
+- A `quick-gzip` fuzz target.
 
 ## [0.6.0] - 2026-11-27
 

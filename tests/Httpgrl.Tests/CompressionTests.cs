@@ -90,6 +90,75 @@ internal static class CompressionTests
             T.Eq(null, Header(await s.Raw(Get("/up/nt", "gzip")), "Content-Encoding"));
         });
 
+        T.Add("compression: the level-1 gzip encoder round-trips every size and shape, never larger than storing", () =>
+        {
+            var r = new Random(7);
+            var text = Encoding.ASCII.GetBytes(string.Concat(Enumerable.Repeat(Text, 4)));
+            foreach (int n in new[] { 0, 1, 3, 4, 5, 7, 8, 9, 100, 258, 259, 1000, 4096, 32767, 32768, 32769, 40000, 65535, 65536 })
+            {
+                var noise = new byte[n];
+                r.NextBytes(noise);
+                var zeros = new byte[n];
+                var b64 = Encoding.ASCII.GetBytes(Convert.ToBase64String(noise))[..n];
+                var period = new byte[n]; // matches at every distance up to the window, overlapping ones included
+                for (int i = 0; i < n; i++) period[i] = (byte)(i % (1 + n / 3));
+                foreach (var (name, data) in new[] { ("noise", noise), ("zeros", zeros), ("base64", b64), ("text", text[..Math.Min(n, text.Length)]), ("period", period) })
+                {
+                    var o = new byte[QuickGzip.MaxOutput(data.Length)];
+                    int len = QuickGzip.Compress(data, o);
+                    T.True(len <= 18 + data.Length + 5 * Math.Max(1, (data.Length + 65534) / 65535), $"{name} {n}: {len} bytes");
+                    var back = new MemoryStream();
+                    using (var gz = new GZipStream(new MemoryStream(o, 0, len), CompressionMode.Decompress)) gz.CopyTo(back);
+                    T.True(back.ToArray().AsSpan().SequenceEqual(data), $"{name} {n} round trip");
+                }
+            }
+            // As good as zlib's level 1 on text (both are greedy with the fixed Huffman code).
+            var t16 = text[..16384];
+            var ours = QuickGzip.Compress(t16, new byte[QuickGzip.MaxOutput(t16.Length)]);
+            var zl = new MemoryStream();
+            using (var gz = new GZipStream(zl, new ZLibCompressionOptions { CompressionLevel = 1 }, leaveOpen: true)) gz.Write(t16);
+            T.True(ours <= zl.Length * 11 / 10, $"ours {ours}, zlib {zl.Length}");
+            T.Eq(0xCBF43926u, Crc32.Compute("123456789"u8));
+            var crcIn = new byte[4096];
+            r.NextBytes(crcIn);
+            for (int n = 0; n <= 300; n++) T.Eq(Crc32.ComputeScalar(crcIn.AsSpan(0, n)), Crc32.Compute(crcIn.AsSpan(0, n)), $"crc of {n} bytes");
+            for (int n = 300; n <= crcIn.Length; n += 97) T.Eq(Crc32.ComputeScalar(crcIn.AsSpan(7, n - 7)), Crc32.Compute(crcIn.AsSpan(7, n - 7)), $"crc of {n - 7} bytes");
+        });
+
+        T.Add("compression: the gzip encoder buffers small bodies, and hands long, flushed or higher-level ones to zlib", async () =>
+        {
+            var data = Encoding.ASCII.GetBytes(string.Concat(Enumerable.Repeat(Text, 6))); // ~300 KB
+            async Task<byte[]> Encode(int level, int bodyLen, int chunk, bool flushMidway)
+            {
+                var sink = new MemoryStream();
+                await using (var e = new GzipEncodeStream(sink, level))
+                {
+                    for (int o = 0; o < bodyLen; o += chunk)
+                    {
+                        await e.WriteAsync(data.AsMemory(o, Math.Min(chunk, bodyLen - o)));
+                        if (flushMidway && o == 0) { await e.FlushAsync(); T.True(sink.Length > 0, "a flush pushes bytes out"); }
+                    }
+                }
+                var back = new MemoryStream();
+                using (var gz = new GZipStream(new MemoryStream(sink.ToArray()), CompressionMode.Decompress)) gz.CopyTo(back);
+                T.True(back.ToArray().AsSpan().SequenceEqual(data.AsSpan(0, bodyLen)), $"level {level}, {bodyLen} bytes in {chunk}s, flush {flushMidway}");
+                return sink.ToArray();
+            }
+            foreach (int level in new[] { 1, 6 })
+                foreach (int len in new[] { 0, 10, 20000, QuickGzip.MaxInput, QuickGzip.MaxInput + 1, data.Length })
+                    foreach (int chunk in new[] { 1000, 32768 })
+                        foreach (bool flush in new[] { false, true })
+                            if (!(flush && len == 0)) await Encode(level, len, chunk, flush);
+            // Level 1, small, unflushed: our encoder (XFL 4, deterministic), not zlib.
+            T.Eq(QuickGzip.Compress(data.AsSpan(0, 20000), new byte[QuickGzip.MaxOutput(20000)]), (await Encode(1, 20000, 1000, false)).Length);
+            // Abandoned: Dispose without DisposeAsync writes nothing and returns the buffer.
+            var dead = new MemoryStream();
+            var a = new GzipEncodeStream(dead, 1);
+            await a.WriteAsync(data.AsMemory(0, 5000));
+            a.Dispose();
+            T.Eq(0L, dead.Length);
+        });
+
         T.Add("compression: a streamed response is flushed through the compressor, not held back", async () =>
         {
             var release = new TaskCompletionSource();

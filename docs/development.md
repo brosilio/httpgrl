@@ -84,6 +84,14 @@ tracked in [GitHub issues](https://github.com/brosilio/httpgrl/issues).
 - **Distributed by project reference,** not NuGet. Their API is semver public API (see AGENTS.md).
 - HTTP/1, HTTP/2, hosting and the pipeline stay in Core until a consumer outside httpgrl needs them ([#6](https://github.com/brosilio/httpgrl/issues/6)).
 
+**Compression**
+- **Small gzip bodies skip zlib.** At `gzip_comp_level 1` (the default), a body of up to 64 KiB is buffered and
+  compressed in one go by `QuickGzip`, a managed encoder using the same scheme as zlib-ng's level 1 (greedy matches,
+  the fixed Huffman code; stored blocks when that's smaller). zlib-ng allocates and clears about 256 KiB per stream,
+  which cost more than compressing a small page and evicted the server's working set from cache. Longer bodies,
+  flushed (streaming) ones and other levels go to `GZipStream`. It's safe code (spans, no `unsafe`), its CRC uses
+  PCLMULQDQ or the Arm CRC instructions, and the `quick-gzip` fuzz target checks it round-trips through zlib.
+
 ## Testing
 
 The suite in `tests/Httpgrl.Tests` is dependency-free (`Harness.cs`) and runs real sockets and real TLS. A filter

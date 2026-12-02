@@ -43,7 +43,7 @@ internal static partial class Fuzz
 
     private static readonly Lazy<Target[]> All = new(() =>
     [
-        LogPrivacyTarget(), H2HeadTarget(), RequestTarget(), UriTarget(), ChunkedTarget(), UpstreamTarget(), ConfigTarget(), CrlTarget(), AcceptEncodingTarget(), OcspTarget(), OcspSignedTarget(), ProxyProtocolTarget(), TunnelHandshakeTarget(), PathMapTarget(), RangeTarget(), HostTarget(), RewriteTarget(), HpackTarget(), HuffmanTarget(), H2FramesTarget(), H2SessionTarget(),
+        LogPrivacyTarget(), H2HeadTarget(), RequestTarget(), UriTarget(), ChunkedTarget(), UpstreamTarget(), ConfigTarget(), CrlTarget(), AcceptEncodingTarget(), OcspTarget(), OcspSignedTarget(), ProxyProtocolTarget(), TunnelHandshakeTarget(), PathMapTarget(), RangeTarget(), HostTarget(), RewriteTarget(), HpackTarget(), HuffmanTarget(), QuickGzipTarget(), H2FramesTarget(), H2SessionTarget(),
         QuicVarIntTarget(), QuicPacketTarget(), QuicFramesTarget(), QuicTransportParametersTarget(), QuicConnectionTarget(), QuicClientHandshakeTarget(), QuicClientFramesTarget(), QpackTarget(), H3FramesTarget(), H3SessionTarget(),
     ]);
 
@@ -62,7 +62,7 @@ internal static partial class Fuzz
         }
     }
 
-    private static readonly string[] SuiteTargets = [ "log-privacy", "request", "uri", "chunked", "upstream", "config", "crl", "accept-encoding", "ocsp", "ocsp-signed", "proxy-protocol", "tunnel-handshake", "path-map", "range", "host", "rewrite", "hpack", "huffman", "h2-head", "h2-frames", "h2-session", "quic-varint", "quic-packet", "quic-frames", "quic-tp", "quic-connection", "quic-client-handshake", "quic-client-frames", "qpack", "h3-frames", "h3-session"];
+    private static readonly string[] SuiteTargets = [ "log-privacy", "request", "uri", "chunked", "upstream", "config", "crl", "accept-encoding", "ocsp", "ocsp-signed", "proxy-protocol", "tunnel-handshake", "path-map", "range", "host", "rewrite", "hpack", "huffman", "quick-gzip", "h2-head", "h2-frames", "h2-session", "quic-varint", "quic-packet", "quic-frames", "quic-tp", "quic-connection", "quic-client-handshake", "quic-client-frames", "qpack", "h3-frames", "h3-session"];
 
     private static void RegisterReproducibility() =>
         T.Add("fuzz: inputs derive from (seed, iteration, target) alone, identically in every process", () =>
@@ -658,6 +658,28 @@ internal static partial class Fuzz
             if (!back.AsSpan(0, m).SequenceEqual(dec.AsSpan(0, n))) throw new Finding("encode/decode round trip differs");
             return true;
         }, MaxLen: 512);
+
+    /// <summary>
+    /// The level-1 gzip encoder (response bodies can come from an upstream): any input decodes back to itself with zlib,
+    /// within the output bound, never larger than storing it, and the same input always gives the same bytes.
+    /// </summary>
+    private static Target QuickGzipTarget() => new("quick-gzip",
+        B("hello hello hello hello", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "<html><head></head><body></body></html>"),
+        B("abcd", "\x00\x00\x00\x00", "\xff", "<div class=\"x\">"),
+        data =>
+        {
+            var out1 = new byte[Httpgrl.Modules.Compression.QuickGzip.MaxOutput(data.Length)];
+            int n = Httpgrl.Modules.Compression.QuickGzip.Compress(data, out1);
+            int stored = 18 + data.Length + 5 * Math.Max(1, (data.Length + 65534) / 65535);
+            if (n > stored) throw new Finding($"{n} bytes for {data.Length}, more than storing it");
+            using var gz = new System.IO.Compression.GZipStream(new MemoryStream(out1, 0, n), System.IO.Compression.CompressionMode.Decompress);
+            var back = new MemoryStream();
+            gz.CopyTo(back);
+            if (!back.ToArray().AsSpan().SequenceEqual(data)) throw new Finding("gzip round trip differs");
+            var out2 = new byte[out1.Length];
+            if (Httpgrl.Modules.Compression.QuickGzip.Compress(data, out2) != n || !out2.AsSpan(0, n).SequenceEqual(out1.AsSpan(0, n))) throw new Finding("output not deterministic");
+            return true;
+        }, MaxLen: 70_000);
 
     /// <summary>
     /// A stream of HTTP/2 frames: each read consumes exactly its header and declared length, stays within the frame size

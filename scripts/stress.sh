@@ -59,6 +59,9 @@ trap cleanup EXIT
 
 head -c 1024 /dev/urandom | base64 -w 76 | head -c 1024 >"$work/www/1k.html"
 head -c 40960 /dev/urandom >"$work/www/40k.bin"
+# Compressible, roughly like a real page: markup with varying links and text.
+for i in $(seq 0 600); do printf '<li class="item-%d"><a href="/p/%d">entry %d: the quick brown fox</a></li>\n' $((i % 17)) $((i * 7919 % 10007)) "$i"; done >"$work/www/40k.html"
+truncate -s 40960 "$work/www/40k.html"
 head -c $((1 << 20)) /dev/urandom >"$work/www/big.bin"
 cp "$work/www/1k.html" "$work/up/1k.html"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=h2.test \
@@ -107,6 +110,7 @@ for _ in $(seq 50); do curl -sf "http://127.0.0.1:$P/1k.html" -o /dev/null && br
 scenarios=(
   "h1-1k|--h1 -c 128 -m 1 http://127.0.0.1:$P/1k.html"
   "h1-1k-gzip|--h1 -c 128 -m 1 -H accept-encoding:gzip http://127.0.0.1:$P/1k.html"
+  "h1-40k-gzip|--h1 -c 128 -m 1 -H accept-encoding:gzip http://127.0.0.1:$P/40k.html"
   "h1-40k|--h1 -c 128 -m 1 http://127.0.0.1:$P/40k.bin"
   "h1-proxy-1k|--h1 -c 128 -m 1 http://127.0.0.1:$P/proxy/1k.html"
   "h1-tls-1k|--h1 -c 128 -m 1 https://127.0.0.1:$T/1k.html"

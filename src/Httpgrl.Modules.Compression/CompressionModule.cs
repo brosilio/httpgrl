@@ -109,7 +109,7 @@ public sealed class CompressionModule : IModule
         int level = coding == ContentCoding.Brotli ? c.BrotliLevel ?? 4 : c.GzipLevel ?? 1;
         resp.EncodeBody(coding == ContentCoding.Brotli
             ? sink => new BrotliEncodeStream(sink, level)
-            : sink => new GZipStream(sink, new ZLibCompressionOptions { CompressionLevel = level }, leaveOpen: true));
+            : sink => new GzipEncodeStream(sink, level));
     }
 
     private static bool TypeMatches(string? contentType, string[] types)
