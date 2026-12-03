@@ -303,7 +303,8 @@ internal sealed class H2ResponseWire(H2Stream stream) : ResponseWire
             _headPending = false;
             // A response without a body ends with its HEADERS frame.
             bool headEnds = endStream && (_noBody || _len == 0);
-            await stream.Session.SendHeadersAsync(stream, _head.AsMemory(0, _headLen), headEnds).ConfigureAwait(false);
+            // With body bytes ready, the HEADERS go out in the same write as the first DATA frame.
+            await stream.Session.SendHeadersAsync(stream, _head.AsMemory(0, _headLen), headEnds, flush: headEnds || _noBody || _len == 0).ConfigureAwait(false);
             if (headEnds) return;
         }
         if (_noBody)

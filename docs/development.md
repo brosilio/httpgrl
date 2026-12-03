@@ -66,6 +66,10 @@ tracked in [GitHub issues](https://github.com/brosilio/httpgrl/issues).
 - **`Alt-Svc` is automatic with `http3 on`** (an explicit `add_header Alt-Svc` wins).
 - **WebSockets over HTTP/2 and HTTP/3** (extended CONNECT) reach modules as HTTP/1.1 upgrade requests, so modules
   don't care which protocol carried them.
+- **One write at a time, as many frames as are ready.** Each connection queues outgoing frames in one buffer; the
+  writer that takes the transport sends everything pending, so concurrent streams share TLS records and system
+  calls. Writers still wait for their own bytes, which keeps backpressure and `send_timeout` per stream. A
+  response's HEADERS wait for its first DATA frame, unless that frame must wait for flow-control window.
 - **Timers:** the HTTP/1 sweeper keeps its deadlines (and enforces per-stream ones); QUIC's millisecond timers run
   on each endpoint's own thread. Either way: cheap per connection, impossible for a client to dodge.
 - **0-RTT is never accepted** on the server (it's replayable). `proxy_pass` upstreams and tunnels stay HTTP/1.1.

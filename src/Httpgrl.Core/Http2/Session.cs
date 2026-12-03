@@ -51,7 +51,7 @@ internal sealed class Http2Session
     private readonly Dictionary<int, H2Stream> _streams = new();
     private readonly List<Task> _handlers = new();
     private readonly List<(H2Stream S, int Code)> _pending = new(); // admitted, handler not started yet; reader thread
-    private readonly SemaphoreSlim _write = new(1, 1);
+    private readonly SemaphoreSlim _write = new(1, 1); // owns the transport for writing (and closing)
     private readonly List<TaskCompletionSource> _windowWaiters = new();
 
     private int _lastStreamId, _active;
@@ -62,7 +62,17 @@ internal sealed class Http2Session
     private volatile bool _goingAway;        // the final GOAWAY is out: no new streams
     private int _goAwaySent;                  // 0 none, 1 the drain's first GOAWAY (awaiting its PING), 2 the final one
     private int _closing;                     // the graceful close has begun (close_notify, FIN, then read to EOF)
-    private bool _writeClosed;                // under _write: nothing more may be written
+    private bool _writeClosed;                // set under _write and _outLock: nothing more may be written
+
+    // Outgoing frames, coalesced. Writers append under _outLock; whoever then holds _write sends everything pending
+    // in one write, so frames that queue up while a write is in flight (other streams', a response's HEADERS and its
+    // DATA) share the next TLS write. Each writer still waits until its own bytes are out: backpressure, send_timeout
+    // and write errors reach it as before. The buffer exists only while something is pending.
+    private readonly object _outLock = new();
+    private byte[]? _out;
+    private int _outLen;
+    private long _queued, _sent;              // bytes appended / written so far; under _outLock
+    private Exception? _writeError;           // a failed write: every later writer fails too; under _outLock
     private bool _peerGoAway;
     private int _goAwayLast = int.MaxValue;   // the final GOAWAY's last stream; under _lock
     private static readonly byte[] DrainPing = "h2drain!"u8.ToArray();
@@ -662,6 +672,7 @@ internal sealed class Http2Session
                 _windowWaiters.Add(t);
                 wait = t.Task;
             }
+            await FlushAllAsync().ConfigureAwait(false); // a HEADERS frame held back for this DATA doesn't wait on the window
             await wait.ConfigureAwait(false);
         }
     }
@@ -680,14 +691,7 @@ internal sealed class Http2Session
             {
                 if (!data.IsEmpty) n = await ReserveAsync(s, Math.Min(data.Length, _peerMaxFrame)).ConfigureAwait(false);
                 last = endStream && n == data.Length;
-                var frame = ArrayPool<byte>.Shared.Rent(FrameReader.HeaderSize + n);
-                try
-                {
-                    FrameWriter.Header(frame, n, FrameType.Data, last ? FrameFlags.EndStream : (byte)0, s.Id);
-                    data.Span[..n].CopyTo(frame.AsSpan(FrameReader.HeaderSize));
-                    await WriteStreamAsync(s, frame.AsMemory(0, FrameReader.HeaderSize + n), last).ConfigureAwait(false);
-                }
-                finally { ArrayPool<byte>.Shared.Return(frame); }
+                await FlushToAsync(QueueData(s, data.Span[..n], last)).ConfigureAwait(false);
             }
             finally { s.EndWrite(n); }
             Interlocked.Increment(ref _earned);
@@ -697,8 +701,11 @@ internal sealed class Http2Session
         while (!data.IsEmpty);
     }
 
-    /// <summary>A field block as HEADERS (and CONTINUATION, past the peer's frame size), written contiguously.</summary>
-    public async ValueTask SendHeadersAsync(H2Stream s, ReadOnlyMemory<byte> block, bool endStream)
+    /// <summary>
+    /// A field block as HEADERS (and CONTINUATION, past the peer's frame size), written contiguously. With
+    /// <paramref name="flush"/> false it's only queued, to go out with the DATA that follows it at once.
+    /// </summary>
+    public async ValueTask SendHeadersAsync(H2Stream s, ReadOnlyMemory<byte> block, bool endStream, bool flush = true)
     {
         int frames = Math.Max(1, (block.Length + _peerMaxFrame - 1) / _peerMaxFrame);
         var buf = ArrayPool<byte>.Shared.Rent(block.Length + frames * FrameReader.HeaderSize);
@@ -714,35 +721,129 @@ internal sealed class Http2Session
                 pos += FrameReader.HeaderSize + n;
                 at += n;
             }
-            await WriteStreamAsync(s, buf.AsMemory(0, pos), endStream).ConfigureAwait(false);
+            long end = QueueStream(s, buf.AsSpan(0, pos), endStream);
+            if (flush) await FlushToAsync(end).ConfigureAwait(false);
         }
         finally { ArrayPool<byte>.Shared.Return(buf); }
     }
 
-    private async ValueTask WriteStreamAsync(H2Stream s, ReadOnlyMemory<byte> frames, bool ends)
+    /// <summary>Queues a DATA frame, its payload copied straight into the output.</summary>
+    private long QueueData(H2Stream s, ReadOnlySpan<byte> payload, bool ends)
     {
-        await _write.WaitAsync().ConfigureAwait(false);
-        try
+        Span<byte> header = stackalloc byte[FrameReader.HeaderSize];
+        FrameWriter.Header(header, payload.Length, FrameType.Data, ends ? FrameFlags.EndStream : (byte)0, s.Id);
+        lock (_outLock)
         {
             if (s.LocalClosed || _writeClosed) throw new OperationCanceledException("stream reset");
             if (ends) s.LocalClosed = true;
-            _conn.WriteOpTimeout = _core.SendTimeoutMs;
-            await _transport.WriteAsync(frames).ConfigureAwait(false);
+            return Queue(header, payload);
+        }
+    }
+
+    private long QueueStream(H2Stream s, ReadOnlySpan<byte> frames, bool ends)
+    {
+        lock (_outLock)
+        {
+            if (s.LocalClosed || _writeClosed) throw new OperationCanceledException("stream reset");
+            if (ends) s.LocalClosed = true;
+            return Queue(frames, default);
+        }
+    }
+
+    private ValueTask WriteAsync(byte[] a, byte[]? b = null)
+    {
+        long end;
+        lock (_outLock)
+        {
+            if (_writeClosed) return ValueTask.CompletedTask;
+            end = Queue(a, b);
+        }
+        return FlushToAsync(end);
+    }
+
+    /// <summary>Appends frames to the pending output; returns the stream position just past them. Under _outLock.</summary>
+    private long Queue(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)
+    {
+        int need = _outLen + a.Length + b.Length;
+        if (_out is null || need > _out.Length)
+        {
+            var bigger = ArrayPool<byte>.Shared.Rent(Math.Max(need, 16 << 10));
+            if (_out is not null)
+            {
+                _out.AsSpan(0, _outLen).CopyTo(bigger);
+                ArrayPool<byte>.Shared.Return(_out);
+            }
+            _out = bigger;
+        }
+        a.CopyTo(_out.AsSpan(_outLen));
+        b.CopyTo(_out.AsSpan(_outLen + a.Length));
+        _outLen = need;
+        return _queued += a.Length + b.Length;
+    }
+
+    private ValueTask FlushAllAsync()
+    {
+        long end;
+        lock (_outLock) end = _queued;
+        return FlushToAsync(end);
+    }
+
+    /// <summary>Returns once the output up to <paramref name="end"/> is written, writing whatever is pending if no one else has.</summary>
+    private async ValueTask FlushToAsync(long end)
+    {
+        lock (_outLock)
+        {
+            if (_writeError is not null) throw new IOException("connection write failed", _writeError);
+            if (_sent >= end) return;
+        }
+        await _write.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            lock (_outLock)
+            {
+                if (_writeError is not null) throw new IOException("connection write failed", _writeError);
+                if (_sent >= end) return; // went out in another writer's batch
+            }
+            await WritePendingAsync().ConfigureAwait(false);
         }
         finally { _write.Release(); }
     }
 
-    private async ValueTask WriteAsync(byte[] a, byte[]? b = null)
+    /// <summary>Writes everything pending, in one write. Under _write.</summary>
+    private async ValueTask WritePendingAsync()
     {
-        await _write.WaitAsync().ConfigureAwait(false);
+        byte[]? buf;
+        int len;
+        long upTo;
+        lock (_outLock)
+        {
+            buf = _out;
+            len = _outLen;
+            upTo = _queued;
+            _out = null;
+            _outLen = 0;
+        }
+        if (buf is null) return;
         try
         {
-            if (_writeClosed) return;
             _conn.WriteOpTimeout = _core.SendTimeoutMs;
-            await _transport.WriteAsync(a).ConfigureAwait(false);
-            if (b is not null) await _transport.WriteAsync(b).ConfigureAwait(false);
+            await _transport.WriteAsync(buf.AsMemory(0, len)).ConfigureAwait(false);
+            lock (_outLock) _sent = upTo;
         }
-        finally { _write.Release(); }
+        catch (Exception e)
+        {
+            lock (_outLock) _writeError ??= e;
+            throw;
+        }
+        finally { ArrayPool<byte>.Shared.Return(buf); }
+    }
+
+    /// <summary>Under _write: whatever is still pending goes out (best effort), then nothing more may be queued.</summary>
+    private async ValueTask CloseOutputAsync()
+    {
+        try { await WritePendingAsync().ConfigureAwait(false); }
+        catch (Exception e) when (e is IOException or SocketException or ObjectDisposedException) { }
+        lock (_outLock) _writeClosed = true;
     }
 
     /// <summary>Reset a stream from any thread (sweeper, handler, reader), without waiting.</summary>
@@ -829,7 +930,7 @@ internal sealed class Http2Session
         try
         {
             if (_writeClosed) return;
-            _writeClosed = true;
+            await CloseOutputAsync().ConfigureAwait(false); // frames queued before the close (the final GOAWAY) go first
             // A TCP FIN, no TLS close_notify: the reader still has a read pending on the SslStream, and OpenSSL's
             // SSL_shutdown racing SSL_read on one SSL corrupts its memory (seen as crashes in later handshakes).
             // HTTP/2 needs no close_notify: after GOAWAY, framing says the connection is complete.
@@ -856,7 +957,7 @@ internal sealed class Http2Session
             {
                 if (!_writeClosed)
                 {
-                    _writeClosed = true;
+                    await CloseOutputAsync().ConfigureAwait(false);
                     if (_transport is SslStream ssl) await ssl.ShutdownAsync().ConfigureAwait(false);
                 }
             }

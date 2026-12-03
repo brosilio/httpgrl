@@ -367,6 +367,16 @@ internal static class Http2SessionTests
             T.Contains("request body i/o timeout", s.LogText());
         });
 
+        T.Add("http2: a response's HEADERS, held back to share a write with its DATA, still arrive while the window is shut", async () =>
+        {
+            await using var s = TestServer.Start(Conf("send_timeout 5s;"), Populate);
+            await using var h = await RawH2.ConnectAsync(s.Port, initialWindow: 0);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            await h.SendHeadersAsync(1, true, (":method", "GET"), (":scheme", "https"), (":path", "/index.html"), (":authority", "h2.test"));
+            T.Eq("200", await h.ReadStatusAsync(1));
+            T.True(sw.ElapsedMilliseconds < 2000, $"{sw.ElapsedMilliseconds} ms"); // not held until send_timeout
+        });
+
         T.Add("http2: a client that never opens its window is cut at send_timeout", async () =>
         {
             await using var s = TestServer.Start(Conf("send_timeout 1s;"), Populate);
