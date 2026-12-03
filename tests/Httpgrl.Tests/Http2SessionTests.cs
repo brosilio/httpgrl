@@ -240,6 +240,26 @@ internal static class Http2SessionTests
             }
         });
 
+        T.Add("http2: handlers that start as a connection error closes the connection stop quietly (an attack can't buy error log lines)", async () =>
+        {
+            await using var s = TestServer.Start(Conf(), Populate);
+            for (int round = 0; round < 5; round++)
+            {
+                await using var h = await RawH2.ConnectAsync(s.Port);
+                // Streams admitted in the same read as a connection error start as the session winds down (the GOAWAY
+                // covers them), and race its close for the transport.
+                var batch = new List<byte>();
+                for (int id = 1; id <= 99; id += 2)
+                    batch.AddRange(RawH2.Frame(FrameType.Headers, (byte)(FrameFlags.EndHeaders | FrameFlags.EndStream), id,
+                        H((":method", "GET"), (":scheme", "https"), (":path", "/big"), (":authority", "h2.test"))));
+                batch.AddRange(RawH2.Frame(FrameType.Data, 0, 0, 1, 2, 3)); // DATA on stream 0: a connection error
+                await h.SendAsync([.. batch]);
+                T.Eq(H2Error.ProtocolError, await h.ReadGoAwayAsync());
+            }
+            await Task.Delay(500);
+            T.NotContains("unhandled exception", s.LogText());
+        });
+
         T.Add("http2: flow-control and priority frames aren't charged as a flood (busy clients send thousands)", async () =>
         {
             await using var s = TestServer.Start(Conf(), Populate);

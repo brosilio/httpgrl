@@ -948,6 +948,11 @@ internal sealed class Http2Session
     {
         _conn.Phase = "lingering close";
         _conn.BaseDeadline = Environment.TickCount64 + 2000;
+        // Handlers still running are done for: abort them first, so their next write is a dropped connection to them
+        // (handled quietly), not an unexplained reset logged as an error. A flood would otherwise buy log lines.
+        H2Stream[] live;
+        lock (_lock) live = [.. _streams.Values];
+        foreach (var st in live) st.Abort("connection closed after GOAWAY", H2Error.Cancel, sendReset: false);
         try
         {
             // The reader has stopped (we're on it), and the write lock keeps handlers off the SslStream: only then may

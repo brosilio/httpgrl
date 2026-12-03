@@ -9,6 +9,11 @@ minor bump may break configuration, the plugin API or the Core APIs; the entry s
 - A device in the web root (even a seekable one, such as a symlink to `/dev/zero`) gets a 403, like a FIFO or a
   socket. Only regular files are served.
 
+### Fixed
+- An HTTP/2 connection ended by a connection error (a flood, a protocol violation) no longer logs an error with a
+  stack trace for each handler still running: they're aborted before the connection stops writing. A client could
+  otherwise buy error log lines at will.
+
 ### Performance
 - HTTP/2 coalesces its output: frames that queue up while a write is in flight (other streams', a response's
   HEADERS and its first DATA frame) go out in one TLS write instead of one each. 25% more requests per second for
